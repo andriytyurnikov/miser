@@ -284,6 +284,9 @@ struct vm {
     /* The world lock guards the threads, the heap's blocks, and the
      * following; world_changed is broadcast when they change. */
     void *world, *world_changed;
+#define STRING_LOCK_BITS 6
+#define STRING_LOCKS (1 << STRING_LOCK_BITS)
+    void *string_locks[STRING_LOCKS]; /* striped locks for string mutations */
     int stopping;                 /* a thread is stopping the world */
     unsigned running;             /* threads in THREAD_RUNNING */
     int last_thread_id;
@@ -828,18 +831,70 @@ value complex_dispatch(struct thread *th, const value *handler, unsigned op, val
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);
 int integer_from_u64(struct thread *th, uint64_t x, value *result);
+static inline unsigned string_lock_index(value s)
+{
+    return (unsigned)((((uint64_t)(uintptr_t)object_address(s) >> 3) *
+                       UINT64_C(0x9E3779B97F4A7C15)) >>
+                      (64 - STRING_LOCK_BITS));
+}
+
+static inline void *string_mutex(value s)
+{
+    return vm.string_locks[string_lock_index(s)];
+}
+
+/* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
+ * count character-boundary changes. Cached offsets depend only on the latter. */
+#define STRING_WRITE_BITS 30
+#define STRING_WRITE_MASK ((INT64_C(1) << STRING_WRITE_BITS) - 1)
+
+static inline value string_layout_key(value layout)
+{
+    if (layout == vm.nil) {
+        return make_fixnum(0);
+    }
+    if (is_fixnum(layout) && fixnum_value(layout) >= 0) {
+        return make_fixnum(fixnum_value(layout) >> STRING_WRITE_BITS);
+    }
+    return layout;
+}
+
+/* True if an inline string moved to a string buffer after holder was read. */
+static inline int inline_string_moved(value object, value holder)
+{
+    if (object != holder || !is_type(object, MISER_WIDETAG_STRING)) {
+        return 0;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    return (word_load(obj(object)) & HEADER_FLAG(MISER_FLAG_INDIRECT)) != 0;
+}
+
+/* A consistent snapshot of a string's backing storage and metadata. */
+struct string_view {
+    const unsigned char *bytes;
+    const value *index_slot;
+    size_t length;
+    value holder;
+    value layout;
+    int ascii;
+};
+void string_snapshot(value s, struct string_view *view);
+const unsigned char *held_string_bytes(value s, size_t *bytes, value *holder);
 /* The UTF-8 bytes of a string, and their number in *bytes. */
 const unsigned char *string_bytes(value s, size_t *bytes);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);
 uint32_t utf8_decode(const unsigned char *s);
+uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail);
 /* The byte offset and the code of character i of a string, which must
  * exist. */
+size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
 size_t string_offset(struct thread *th, value s, size_t i);
 uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */
+void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset);
 void string_remember(struct thread *th, value s, size_t i, size_t offset);
 /* The layout word of a non-ASCII string identifies the byte offsets of
  * its characters. It holds NIL, a layout number, or an index. Changing

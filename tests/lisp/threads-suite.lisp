@@ -24,6 +24,207 @@
 
 (defvar *atomic-count* 0)
 
+(defvar *published-cons* (cons 0 0))
+(defvar *publish-stop* nil)
+
+(defstruct (published-pair (:constructor make-published-pair (left right)))
+  left
+  right)
+
+(defun %publish-objects (holder count)
+  (declare (type simple-vector holder) (type fixnum count) (optimize (speed 3)))
+  (loop :for i fixnum :from 1 :to count
+        :do (setf (symbol-value '*published-cons*) (cons i (- i))
+                  (svref holder 0) (vector i (1+ i))
+                  (svref holder 1) (make-published-pair i (- i)))
+            (when (zerop (logand i 255))
+              (make-array 64 :element-type '(unsigned-byte 8) :initial-element 255))))
+
+(defun %read-published-objects (holder)
+  (declare (type simple-vector holder) (optimize (speed 3)))
+  (let ((last-cons 0)
+        (last-vec 0)
+        (last-pair 0)
+        (bad nil))
+    (declare (type fixnum last-cons last-vec last-pair))
+    (loop :until *publish-stop*
+          :do (let ((c (symbol-value '*published-cons*))
+                    (v (svref holder 0))
+                    (p (svref holder 1)))
+                (cond ((and (consp c)
+                            (typep (car c) 'fixnum)
+                            (eql (cdr c) (- (car c)))
+                            (>= (car c) last-cons))
+                       (setq last-cons (car c)))
+                      (t (unless bad (setq bad (list ':cons last-cons c)))))
+                (cond ((and (simple-vector-p v)
+                            (= (length v) 2)
+                            (typep (svref v 0) 'fixnum)
+                            (eql (svref v 1) (1+ (svref v 0)))
+                            (>= (svref v 0) last-vec))
+                       (setq last-vec (svref v 0)))
+                      (t (unless bad (setq bad (list ':vector last-vec v)))))
+                (cond ((and (published-pair-p p)
+                            (typep (published-pair-left p) 'fixnum)
+                            (eql (published-pair-right p) (- (published-pair-left p)))
+                            (>= (published-pair-left p) last-pair))
+                       (setq last-pair (published-pair-left p)))
+                      (t (unless bad (setq bad (list ':pair last-pair p)))))))
+    bad))
+
+(defun %seed-publication-holes ()
+  (loop :for i :below 1024
+        :collect (list (vector i (- i))
+                       (make-array 32 :element-type '(unsigned-byte 64)
+                                      :initial-element #xdeadbeef00000001)))
+  nil)
+
+(defun %check-object-publication ()
+  ;; Populate and sweep holes with dead pointers and raw bytes before testing.
+  (%seed-publication-holes)
+  (miser-ext:gc :full t)
+  (dolist (inhibit '(nil t))
+    (let ((holder (vector (vector 0 1) (make-published-pair 0 0))))
+      (setf (symbol-value '*published-cons*) (cons 0 0)
+            (symbol-value '*publish-stop*) nil)
+      (let ((reader (mt:make-thread
+                     (lambda ()
+                       (cond (inhibit (miser-jit:without-jit (%read-published-objects holder)))
+                             (t (%read-published-objects holder)))))))
+        (unwind-protect
+             (cond (inhibit (miser-jit:without-jit (%publish-objects holder 40000)))
+                   (t (%publish-objects holder 200000)))
+          (setf (symbol-value '*publish-stop*) t))
+        (check (null (mt:join-thread reader))))))
+  ;; Cold call-site caches shared across threads creating thread-local instances.
+  (let* ((class-name (gensym "PUBLISHED-ITEM"))
+         (work (progn
+                 (eval `(defclass ,class-name ()
+                          ((left :initarg :left)
+                           (right :initarg :right))))
+                 (compile nil
+                          `(lambda (start count)
+                             (loop :for i :from start :below (+ start count)
+                                   :for item := (make-instance ',class-name :left i :right (- i))
+                                   :always (and (typep item ',class-name)
+                                                (eql (slot-value item 'left) i)
+                                                (eql (slot-value item 'right) (- i))))))))
+         (ready (mt:make-semaphore))
+         (go (mt:make-semaphore))
+         (threads (loop :for k :below 4
+                        :collect (mt:make-thread
+                                  (lambda (offset)
+                                    (mt:signal-semaphore ready)
+                                    (mt:wait-on-semaphore go)
+                                    (funcall work offset 2000))
+                                  :arguments (list (* k 2000))))))
+    (dotimes (i 4) (mt:wait-on-semaphore ready))
+    (mt:signal-semaphore go 4)
+    (dolist (thread threads)
+      (check (eq (mt:join-thread thread) t))))
+  ;; Sibling-word ordering across VECTOR-PUSH: acquiring FILL-POINTER via
+  ;; OBJECT-REF orders the read of the newly pushed element after its store.
+  (let ((vec (make-array 8000 :fill-pointer 0 :initial-element nil)))
+    (setf (symbol-value '*publish-stop*) nil)
+    (let ((readers (loop :for inhibit :in '(nil t)
+                         :collect (mt:make-thread
+                                   (lambda (no-jit)
+                                     (flet ((scan ()
+                                              (loop :until *publish-stop*
+                                                    :always (let ((fp (fill-pointer vec)))
+                                                              (or (zerop fp)
+                                                                  (eql (aref vec (1- fp)) fp))))))
+                                       (cond (no-jit (miser-jit:without-jit (scan)))
+                                             (t (scan)))))
+                                   :arguments (list inhibit)))))
+      (unwind-protect
+           (loop :for i :from 1 :to 8000
+                 :do (vector-push i vec))
+        (setf (symbol-value '*publish-stop*) t))
+      (dolist (reader readers)
+        (check (eq (mt:join-thread reader) t)))))
+  ;; Concurrent ASCII->indirect and multi-byte string mutations while reading
+  ;; characters, copying ranges, and snapshotting UTF-8 bytes.
+  (let* ((allowed (list #\a #\b (code-char 233) (code-char #x03BB) (code-char #x1F600)))
+         (strings (coerce (loop :for i :below 32
+                                :collect (make-string 24 :initial-element
+                                                      (cond ((evenp i) #\a)
+                                                            (t (code-char 233)))))
+                          'simple-vector))
+         (views (coerce (loop :for i :below 32
+                              :collect (make-array 24 :element-type 'character
+                                                      :displaced-to (svref strings i)))
+                        'simple-vector)))
+    (setf (symbol-value '*publish-stop*) nil)
+    (let ((readers (loop :for inhibit :in '(nil t)
+                         :collect (mt:make-thread
+                                   (lambda (no-jit)
+                                     (let ((buf (make-array 24)))
+                                       (labels ((valid-char-p (ch)
+                                                  (and (member ch allowed) t))
+                                                (scan ()
+                                                (loop :until *publish-stop*
+                                                      :always (loop :for k fixnum :below (length strings)
+                                                                    :for s := (svref strings k)
+                                                                    :always (and (loop :for j fixnum :below 24
+                                                                                       :always (valid-char-p (schar s j)))
+                                                                                 (progn
+                                                                                   (replace buf s)
+                                                                                   (every #'valid-char-p buf))
+                                                                                 (let ((copy (subseq s 0 24)))
+                                                                                   (loop :for j fixnum :below 24
+                                                                                         :always (valid-char-p (schar copy j))))
+                                                                                 (progn
+                                                                                   (ignore-errors (string= (svref views k) s))
+                                                                                   t))))))
+                                         (cond (no-jit (miser-jit:without-jit (scan)))
+                                               (t (scan))))))
+                                   :arguments (list inhibit))))
+          (writers (loop :for w :below 2
+                         :collect (mt:make-thread
+                                   (lambda (seed)
+                                     (dotimes (round 400 t)
+                                       (let* ((s (svref strings (logand (+ seed round) 31)))
+                                              (pos (mod (+ seed (* round 7)) 24))
+                                              (ch (case (logand (+ seed round) 3)
+                                                    (0 (code-char 233))
+                                                    (1 (code-char #x1F600))
+                                                    (2 #\b)
+                                                    (otherwise (code-char #x03BB)))))
+                                         (setf (schar s pos) ch)
+                                         (when (zerop (logand round 7))
+                                           (fill s ch :start 2 :end 10)))))
+                                   :arguments (list w)))))
+      (unwind-protect
+           (dolist (writer writers)
+             (check (eq (mt:join-thread writer) t)))
+        (setf (symbol-value '*publish-stop*) t))
+      (dolist (reader readers)
+        (check (eq (mt:join-thread reader) t)))))
+  ;; Prefix byte comparisons and CONCATENATE stay clean while a suffix write
+  ;; moves an inline ASCII string to an indirect buffer.
+  (let ((cell (vector (make-string 28 :initial-element #\a)))
+        (expected (make-string 16 :initial-element #\a)))
+    (setf (symbol-value '*publish-stop*) nil)
+    (let ((reader (mt:make-thread
+                   (lambda ()
+                     (loop :until *publish-stop*
+                           :always (let* ((s (svref cell 0))
+                                          (cat (concatenate 'string s "x")))
+                                     (and (string= s expected :end1 16 :end2 16)
+                                          (loop :for i fixnum :below (length cat)
+                                                :for ch := (schar cat i)
+                                                :always (or (eql ch #\a)
+                                                            (eql ch #\x)
+                                                            (eql ch (code-char 233)))))))))))
+      (unwind-protect
+           (dotimes (round 50000)
+             (let ((s (make-string 28 :initial-element #\a)))
+               (setf (svref cell 0) s)
+               (setf (schar s 25) (code-char 233))))
+        (setf (symbol-value '*publish-stop*) t))
+      (check (eq (mt:join-thread reader) t)))))
+
 (defun %snapshot (buffer depth)
   (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
 
@@ -802,4 +1003,6 @@
                 :collect (mt:make-thread (lambda ()
                                            (dotimes (i 1000)
                                              (mt:atomic-incf (atomic-box-count box)))))))
-    (check (eql (atomic-box-count box) 4000))))
+    (check (eql (atomic-box-count box) 4000)))
+
+  (%check-object-publication))
