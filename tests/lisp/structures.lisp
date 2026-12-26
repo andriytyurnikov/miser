@@ -368,6 +368,138 @@ restarts offered."
   (let ((point (owner-point owner)))
     `(make-owner :point ',point :observed (point-y ',point))))
 
+(defvar *load-form-events*)
+
+(defstruct (event (:constructor make-event (name))) name creation initialization)
+
+(defmethod make-load-form ((event event) &optional environment)
+  (declare (ignore environment))
+  (values `(progn (push '(create ,(event-name event)) *load-form-events*)
+                  (list ',(event-name event) ',(event-creation event)))
+          `(push '(initialize ,(event-name event) ,(event-initialization event))
+                 *load-form-events*)))
+
+(defun %load-form-events (&rest links)
+  "Return what the load forms of new events A, B, C, and D do, and in what order,
+when A is saved. Each of LINKS is (event slot event): the form of SLOT of the first
+event refers to the second one."
+  (let* ((events (mapcar 'make-event '(a b c d)))
+         (*load-form-events* '())
+         (path "build/load-form-events.tape")
+         (miser-internal/compiler/tape:*load-form-compiler*
+           'miser-internal/compiler/compile-file::%load-form-template))
+    (flet ((event (name) (find name events :key 'event-name)))
+      (dolist (link links)
+        (destructuring-bind (from slot to) link
+          (ecase slot
+            ((creation) (setf (event-creation (event from)) (event to)))
+            ((initialization) (setf (event-initialization (event from)) (event to))))))
+      (miser-internal/compiler/tape:write-tape path (list (list ':call 'identity (event 'a))))
+      (load path))
+    (mapcar (lambda (event) (list (first event) (second event))) (reverse *load-form-events*))))
+
+(deftest load-form-dependencies
+  ;; An object is initialized as soon as the objects that its form refers to are created.
+  (check (equal (%load-form-events '(a creation b))
+                '((create b) (initialize b) (create a) (initialize a))))
+  (check (equal (%load-form-events '(a initialization b))
+                '((create a) (create b) (initialize b) (initialize a))))
+  ;; B's initialization waits for A, which is still being created.
+  (let ((events (%load-form-events '(a creation b) '(b initialization a))))
+    (check (= (length events) 4))
+    (check (equal (subseq events 0 2) '((create b) (create a)))))
+  ;; C's waits too, since it refers to B, which waits.
+  (let ((events (%load-form-events '(a creation b) '(b initialization c) '(c initialization a))))
+    (check (= (length events) 6))
+    (check (< (position '(create a) events :test 'equal)
+              (position '(initialize c) events :test 'equal)
+              (position '(initialize b) events :test 'equal))))
+  ;; A's needs nothing, so B's, which waited, finds A initialized.
+  (let ((events (%load-form-events '(a creation b) '(b initialization a))))
+    (check (equal events '((create b) (create a) (initialize a) (initialize b)))))
+  ;; A's initialization creates C, whose own refers to B, which waited for A.
+  (let ((events (%load-form-events '(a creation b) '(b initialization a) '(a initialization c)
+                                   '(c initialization b))))
+    (check (equal events '((create b) (create a) (initialize b)
+                           (create c) (initialize c) (initialize a))))))
+
+(defstruct holder event value)
+
+(defmethod make-load-form ((holder holder) &optional environment)
+  (make-load-form-saving-slots holder :environment environment))
+
+(defstruct reader holder)
+
+(defmethod make-load-form ((reader reader) &optional environment)
+  (declare (ignore environment))
+  (values `(make-reader :holder ',(reader-holder reader))
+          `(push (holder-value ',(reader-holder reader)) *load-form-events*)))
+
+(deftest load-form-structure-slots
+  ;; The holder waits for the reader to be created, and the reader's
+  ;; initialization reads the holder's slots.
+  (let* ((reader (make-reader))
+         (*load-form-events* '())
+         (path "build/load-form-slots.tape")
+         (miser-internal/compiler/tape:*load-form-compiler*
+           'miser-internal/compiler/compile-file::%load-form-template))
+    (setf (reader-holder reader) (make-holder :event reader :value 42))
+    (miser-internal/compiler/tape:write-tape path (list (list ':call 'identity reader)))
+    (load path)
+    (check (equal *load-form-events* '(42)))))
+
+(defstruct link next data)
+
+(defmethod make-load-form ((link link) &optional environment)
+  (declare (ignore environment))
+  (values `(make-link :next ',(link-next link))
+          `(setf (link-data ',link) ',(link-data link))))
+
+(defun %loaded (object)
+  (push object *load-form-events*))
+
+(defun %reload (object)
+  "Write OBJECT to a tape and return what loading it makes."
+  (let ((*load-form-events* '())
+        (path "build/load-form-cycle.tape")
+        (miser-internal/compiler/tape:*load-form-compiler*
+          'miser-internal/compiler/compile-file::%load-form-template))
+    (miser-internal/compiler/tape:write-tape path (list (list ':call '%loaded object)))
+    (load path)
+    (first *load-form-events*)))
+
+(deftest load-form-unfinished-container
+  (let* ((link (make-link))
+         (v (vector link)))
+    (setf (link-data link) v)
+    (let ((v (%reload v)))
+      (check (eq (link-data (svref v 0)) v))))
+  ;; C's initialization refers to V, which is still being written.
+  (let* ((c (make-link))
+         (v (vector c))
+         (a (make-link :data c)))
+    (setf (link-next a) (make-holder :event a :value v)
+          (link-data c) v)
+    (let ((a (%reload a)))
+      (check (eq (svref (link-data (link-data a)) 0) (link-data a)))
+      (check (eq (link-data (link-data a)) (holder-value (link-next a)))))))
+
+(deftest load-form-cycle-entered-elsewhere
+  ;; X, Y, and Z refer to each other. Counting references enters the cycle at X,
+  ;; and writing it at Z, since B's initialization waits.
+  (dolist (make-y '(vector list))
+    (let* ((b (make-link))
+           (a (make-link :next b))
+           (z (vector nil))
+           (x (vector (funcall make-y z))))
+      (setf (svref z 0) x
+            (link-data b) (vector (make-holder :event a) x)
+            (link-data a) z)
+      (let* ((a (%reload a))
+             (z (link-data a)))
+        (check (eq (elt (svref (svref z 0) 0) 0) z))
+        (check (eq (svref (link-data (link-next a)) 1) (svref z 0)))))))
+
 (deftest tape-structure-initialization-order
   (let* ((point (make-point :y 42))
          (owner (make-owner :point point))

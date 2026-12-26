@@ -40,6 +40,11 @@ sharing, circularity, and the identity
 of uninterned symbols survive. An object that refers to another still being
 built gets a placeholder that a :patch operation fills in later.
 
+The slots of a structure, the entries of a hash table, and an initialization
+form can also refer to objects still being built. They are written once those
+are, so that a form does not see a placeholder or an object that is not
+initialized, unless the two objects refer to each other.
+
 Integers and lengths are LEB128 varints; strings are UTF-8. A tape starts with
 a header: *TAPE-MAGIC*, the format's version, the fingerprint of the VM and
 target language features, and Miser's version. A template
@@ -158,15 +163,20 @@ encodes finite floats."
 object it saves.")
 
 (defstruct (mark (:constructor %make-mark ()))
-  "What writing a tape knows of an object: the number of references to it, its
-state, true if an object that refers to it is built while it is, and its
-index in the object table once saved. The states are :SCANNING and :SCANNED
-while references are counted, and :WRITING, :CREATING, and :WRITTEN while
-operations are written."
+  "What writing a tape knows of an object: the number of references to it; its
+state; true if it refers to an object that was still being written, so that a
+:patch operation names it; its index in the object table once saved; what
+%COMPONENT found; and an object that %PREREQUISITES found that it leads to. The state is NIL until operations for the object are written,
+:WRITING while a container's elements are, :CREATING while a creation form is,
+:WAITING while its slots, entries, or initialization form are still to be
+written, :FILLING while its slots or entries are, and then :WRITTEN."
   (count 0)
   (state nil)
   (patched-p nil)
-  (index nil))
+  (index nil)
+  (order nil)
+  (component nil)
+  (blocker nil))
 
 (defun %mark (object)
   "Return the mark of OBJECT, making it if needed."
@@ -184,12 +194,16 @@ operations are written."
   "Pending patches, as lists of (container position), latest first, by the
 object each waits for.")
 
-(defvar *creations* '()
-  "Active creation forms, each (object . structures awaiting its creation).")
+(defvar *unfinished* '()
+  "The objects, except templates, that are being written, created, or filled,
+innermost first. Each refers to those before it, directly or through others.")
 
-(defvar *waiting-tables* nil
-  "Hash tables whose entries refer to an object still being built, as lists,
-latest first, by that object: each table is filled once its object is built.")
+(defvar *creating* '()
+  "Those of *UNFINISHED* that are being created.")
+
+(defvar *waiting* nil
+  "Lists of the structures, hash tables, and objects with initialization forms
+that wait to be completed, latest first, by the unfinished object each waits for.")
 
 (defvar *load-form-compiler* nil
   "A function that compiles a form, in the null lexical environment, into a
@@ -472,60 +486,50 @@ a tape does not record from the host."
                  (t (list (car forms) (cdr forms))))))
         (t '())))
 
-(defun %scan-child (container-mark child)
-  "Count a reference to CHILD from the object with CONTAINER-MARK, which is being
-scanned, and note there if CHILD is being scanned too."
-  (when (%identity-p child)
-    (let ((mark (%mark child)))
-      (when (eq (mark-state mark) ':scanning)
-        (setf (mark-patched-p container-mark) t))
-      (%scan-marked child mark))))
-
 (defun %scan (object)
-  "Count the references to the objects reachable from OBJECT."
-  (when (%identity-p object)
-    (%scan-marked object (%mark object))))
-
-(defun %scan-marked (object mark)
-  "Count a reference to OBJECT, which has identity and MARK, and the first time,
-to the objects reachable from it. The conses of a list's spine are scanned
-in a loop."
-  (when (= (incf (mark-count mark)) 1)
-    (setf (mark-state mark) ':scanning)
+  "Count a reference to OBJECT, if it has identity, and the first time, those to
+the objects reachable from it. The conses of a list's spine are scanned in a
+loop."
+  (loop
+    (unless (and (%identity-p object) (= (incf (mark-count (%mark object))) 1))
+      (return))
     (cond ((consp object)
-           (let ((spine (list mark))
-                 (cons object)
-                 (cons-mark mark))
-             (loop
-               (%scan-child cons-mark (car cons))
-               (let* ((next (cdr cons))
-                      (next-mark (and (consp next) (%mark next))))
-                 (cond ((and next-mark (zerop (mark-count next-mark)))
-                        (setf (mark-count next-mark) 1
-                              (mark-state next-mark) ':scanning)
-                        (push next-mark spine)
-                        (setq cons next
-                              cons-mark next-mark))
-                       (t (%scan-child cons-mark next)
-                          (return)))))
-             (dolist (each spine)
-               (setf (mark-state each) ':scanned))))
-          (t (dolist (child (%children object))
-               (%scan-child mark child))
-             (setf (mark-state mark) ':scanned)))))
+           (%scan (car object))
+           (setq object (cdr object)))
+          (t (mapc '%scan (%children object))
+             (return)))))
 
-(defun %saved-p (object)
-  "True if OBJECT is saved in the object table once built: it is referred to
-more than once, or by an object built while it is."
+(defun %writing-p (object)
+  "True if OBJECT is a container whose elements are being written."
   (let ((mark (%find-mark object)))
-    (and mark (or (> (mark-count mark) 1) (mark-patched-p mark)))))
+    (and mark (eq (mark-state mark) ':writing))))
 
-(defun %finish (object)
-  "Save OBJECT, just built, if needed, patch the objects waiting for it, and fill
-the hash tables waiting for it. A hash table is always saved, since its
-entries are stored after it is built."
+(defun %saved-p (cons)
+  "True if CONS is saved in the object table once built: it is referred to more
+than once, or refers to an object being written, so that it is patched."
+  (let ((mark (%find-mark cons)))
+    (or (and mark (> (mark-count mark) 1))
+        (%writing-p (car cons))
+        (%writing-p (cdr cons)))))
+
+(defun %begin (object state)
+  "Note that OBJECT is unfinished, in STATE."
+  (setf (mark-state (%mark object)) state)
+  (push object *unfinished*)
+  (when (eq state ':creating)
+    (push object *creating*)))
+
+(defun %finish (object &optional incomplete-p)
+  "Save OBJECT, just built, if needed, patch the objects waiting for it, and
+complete those that can be now. If INCOMPLETE-P is true, OBJECT has slots,
+entries, or an initialization form of its own to write."
   (let ((mark (%mark object)))
-    (setf (mark-state mark) ':written)
+    (when (eq object (first *unfinished*))
+      (pop *unfinished*))
+    (when (eq object (first *creating*))
+      (pop *creating*))
+    (setf (mark-blocker mark) nil
+          (mark-state mark) (if incomplete-p ':waiting ':written))
     (when (or (> (mark-count mark) 1) (mark-patched-p mark) (symbolp object) (packagep object)
               (hash-table-p object) (gethash object *load-forms*))
       (%op ':save)
@@ -539,45 +543,208 @@ entries are stored after it is built."
           (%uint (mark-index (%mark (first patch))))
           (%uint (second patch))
           (%uint (mark-index mark)))))
-    (let ((tables (gethash object *waiting-tables*)))
-      (when tables
-        (remhash object *waiting-tables*)
-        (dolist (table (reverse tables))
-          (%write-entries table))))))
+    (%complete-waiting object)))
 
 (defun %write-child (container position child)
-  (let ((mark (%find-mark child)))
-    (cond ((and mark (eq (mark-state mark) ':writing))
-           (%op ':nil)
-           (push (list container position) (gethash child *patches*)))
-          (t (%write child)))))
+  (cond ((%writing-p child)
+         (%op ':nil)
+         (setf (mark-patched-p (%mark container)) t)
+         (push (list container position) (gethash child *patches*)))
+        (t (%write child))))
 
-(defun %creation-dependency (slots)
-  "Find an unfinished creation that initializing SLOTS would need, even through
-a literal list or another load form. Already created objects can be used as is."
-  (let ((seen (make-hash-table :test 'eq)))
-    (labels ((visit (object)
+;;;; Completing structures, hash tables, and objects with initialization forms
+
+(defun %component (object)
+  "Return a mark that stands for the objects that OBJECT refers to and that refer
+back to it, directly or through others, or :NONE if there are none. This is
+Tarjan's algorithm, which visits each object once for a whole tape."
+  (let ((stack '())
+        (order 0))
+    (labels ((reach (object)
+               ;; Return the least order of an object still on STACK that OBJECT leads to.
                (let ((mark (%find-mark object)))
-                 (when mark
-                   (case (mark-state mark)
-                     ((:creating) (assoc object *creations*))
-                     ((:scanned)
-                      (unless (gethash object seen)
-                        (setf (gethash object seen) t)
-                        (cond ((consp object) (or (visit (car object)) (visit (cdr object))))
-                              (t (some #'visit (%children object)))))))))))
-      (some (lambda (slot) (visit (cdr slot))) slots))))
+                 (cond ((or (null mark) (mark-component mark)) most-positive-fixnum)
+                       ((mark-order mark))
+                       (t (visit object mark)))))
+             (visit (object mark)
+               ;; The conses of a list's spine are visited in a loop.
+               (let ((spine '())
+                     (low most-positive-fixnum))
+                 (loop
+                   (setf (mark-order mark) (incf order))
+                   (push mark stack)
+                   (cond ((consp object)
+                          (push (cons mark (reach (car object))) spine)
+                          (setq object (cdr object)
+                                mark (%find-mark object))
+                          (unless (and (consp object) mark (null (mark-order mark)))
+                            (setq low (reach object))
+                            (return)))
+                         (t (push (cons mark most-positive-fixnum) spine)
+                            (dolist (child (%children object))
+                              (setq low (min low (reach child))))
+                            (return))))
+                 (dolist (entry spine low)
+                   (let ((mark (car entry)))
+                     (setq low (min low (cdr entry) (mark-order mark)))
+                     (when (= low (mark-order mark))
+                       (let ((component (if (eq mark (first stack)) ':none mark)))
+                         (loop
+                           (let ((member (pop stack)))
+                             (setf (mark-component member) component)
+                             (when (eq member mark)
+                               (return)))))
+                       (setq low most-positive-fixnum)))))))
+      (reach object)
+      (mark-component (%mark object)))))
 
-(defun %write-structure-slots (object slots)
-  (when slots
-    (let ((wait (and *creations* (%creation-dependency slots))))
-      (cond (wait (push object (cdr wait)))
-            (t (dolist (slot slots)
-                 (%write-child object (car slot) (cdr slot)))
-               (%op ':slots)
-               (%uint (mark-index (%mark object)))
-               (%uint (length slots))
-               (dolist (slot slots) (%uint (car slot))))))))
+(defun %initialized-p (object)
+  "True if OBJECT is one that load forms make, other than a saved structure."
+  (consp (gethash object *load-forms*)))
+
+(defun %remaining (object)
+  "Return the objects that what is still to be written of OBJECT, which waits,
+refers to."
+  (cond ((%initialized-p object) (list (cdr (%load-form object))))
+        (t (%children object))))
+
+(defun %may-wait-p (object)
+  "True unless it is plain that completing OBJECT need not wait. It waits only
+for an unfinished object that it refers to, and those refer to it, and to each
+other in turn: so if one does, the innermost does too. The slots of a structure
+can be patched, so they wait only for an object being created."
+  (let ((unfinished (first (if (saved-structure-p (gethash object *load-forms*))
+                               *creating*
+                               *unfinished*))))
+    (and unfinished
+         (not (eq (%component object) ':none))
+         (eq (%component object) (%component unfinished)))))
+
+(defun %prerequisites (object)
+  "Return an unfinished object that completing OBJECT must wait for, or NIL, and
+the waiting objects to complete before it. The slots of a structure wait only
+for an object being created, which can be needed even through one still to be
+written. Otherwise, all that OBJECT refers to should be complete. An object whose
+initialization form is being evaluated counts as complete, since it and OBJECT
+refer to each other. Only objects that also refer to OBJECT matter."
+  (let ((component (%component object))
+        (structure-p (saved-structure-p (gethash object *load-forms*)))
+        (seen (make-hash-table :test 'eq))
+        (found '()))
+    (labels ((unfinished-p (object)
+               (member (mark-state (%mark object)) '(:creating :writing :filling)))
+             (visit-each (objects)
+               (dolist (object objects nil)
+                 (let ((blocker (visit object)))
+                   (when blocker
+                     (return blocker)))))
+             (visit (object)
+               ;; The conses of a list's spine are visited in a loop.
+               (let ((spine '())
+                     (blocker nil))
+                 (loop
+                   (let ((mark (%find-mark object)))
+                     (when (or (null mark) (not (eq (mark-component mark) component))
+                               (gethash object seen))
+                       (return))
+                     (setf (gethash object seen) t)
+                     (push mark spine)
+                     (when (and (mark-blocker mark) (not structure-p)
+                                (unfinished-p (mark-blocker mark)))
+                       (setq blocker (mark-blocker mark))
+                       (return))
+                     (case (mark-state mark)
+                       ((:creating) (setq blocker object) (return))
+                       ((:writing :filling)
+                        (unless structure-p
+                          (setq blocker object))
+                        (return))
+                       ((:waiting)
+                        (unless structure-p
+                          (setq blocker (visit-each (%remaining object)))
+                          (push object found))
+                        (return))
+                       ((:written)
+                        (when (or structure-p (%initialized-p object))
+                          (return))))
+                     (cond ((consp object)
+                            (setq blocker (visit (car object)))
+                            (when blocker
+                              (return))
+                            (setq object (cdr object)))
+                           (t (setq blocker (visit-each (%children object)))
+                              (return)))))
+                 (when blocker
+                   (dolist (mark spine)
+                     (setf (mark-blocker mark) blocker)))
+                 blocker)))
+      (unless (eq component ':none)
+        (setf (gethash object seen) t)
+        (let ((blocker (visit-each (%remaining object))))
+          (when blocker
+            (return-from %prerequisites blocker))))
+      (values nil (nreverse found)))))
+
+(defun %write-remaining (object)
+  "Write the slots, entries, or initialization form of OBJECT, which waits."
+  (let ((mark (%mark object))
+        (forms (gethash object *load-forms*)))
+    (cond ((consp forms)
+           (setf (mark-state mark) ':written)
+           (%write (cdr forms))
+           (%op ':init))
+          (t (%begin object ':filling)
+             (cond (forms
+                    (let ((slots (saved-structure-slots forms)))
+                      (dolist (slot slots)
+                        (%write-child object (car slot) (cdr slot)))
+                      (%op ':slots)
+                      (%uint (mark-index mark))
+                      (%uint (length slots))
+                      (dolist (slot slots)
+                        (%uint (car slot)))))
+                   (t (mapc '%write (%hash-table-entries object))
+                      (%op ':entries)
+                      (%uint (mark-index mark))
+                      (%uint (hash-table-count object))))
+             (pop *unfinished*)
+             (setf (mark-state mark) ':written)
+             (%complete-waiting object)))))
+
+(defun %complete (object)
+  "Complete OBJECT, if it still waits, after the waiting objects that it needs,
+or let it wait for an unfinished one. Only the hash of an EQUALP table's key
+depends on whether the key is initialized."
+  (when (eq (mark-state (%mark object)) ':waiting)
+    (multiple-value-bind (unfinished needed)
+        (and (or (%may-wait-p object) (not (saved-structure-p (gethash object *load-forms*))))
+             (%prerequisites object))
+      (cond (unfinished (push object (gethash unfinished *waiting*)))
+            (t (when (or (%initialized-p object)
+                         (and (hash-table-p object) (eq (hash-table-test object) 'equalp)))
+                 (dolist (each needed)
+                   (when (eq (mark-state (%mark each)) ':waiting)
+                     (%write-remaining each))))
+               (%write-remaining object))))))
+
+(defun %complete-waiting (object)
+  "Complete OBJECT, just built or filled, if it waits, and those that wait for it:
+first structures, then hash tables, OBJECT, and the rest."
+  (let ((waiting (reverse (gethash object *waiting*)))
+        (waiting-p (eq (mark-state (%mark object)) ':waiting)))
+    (cond (waiting
+           (remhash object *waiting*)
+           (dolist (each waiting)
+             (when (saved-structure-p (gethash each *load-forms*))
+               (%complete each)))
+           (dolist (each waiting)
+             (when (hash-table-p each)
+               (%complete each)))
+           (%complete object)
+           (mapc '%complete waiting))
+          ((not waiting-p))
+          ((%may-wait-p object) (%complete object))
+          (t (%write-remaining object)))))
 
 (defun %write-load-form-object (object)
   (let ((forms (%load-form object)))
@@ -585,53 +752,11 @@ a literal list or another load form. Already created objects can be used as is."
            (%write (saved-structure-name forms))
            (%op ':structure)
            (%uint (saved-structure-size forms))
-           (%finish object)
-           (%write-structure-slots object (saved-structure-slots forms)))
-          (t (let ((creation (list object)))
-               (setf (mark-state (%mark object)) ':creating)
-               (let ((*creations* (cons creation *creations*)))
-                 (%write (car forms)))
-               (%op ':create)
-               (%finish object)
-               (when (cdr forms)
-                 (%write (cdr forms))
-                 (%op ':init))
-               (dolist (waiting (cdr creation))
-                 (%write-structure-slots waiting (saved-structure-slots (%load-form waiting)))))))))
-
-(defun %unfinished-dependency (objects)
-  "Return an object still being written or created that OBJECTS are or refer to,
-or NIL. While patches are pending, objects already written are searched too,
-since one may still wait for such an object."
-  (let ((seen (make-hash-table :test 'eq)))
-    (labels ((visit (object)
-               (loop
-                 (let ((mark (%find-mark object)))
-                   (when (or (null mark) (gethash object seen))
-                     (return nil))
-                   (setf (gethash object seen) t)
-                   (case (mark-state mark)
-                     ((:writing :creating) (return object))
-                     ((:written) (when (zerop (hash-table-count *patches*)) (return nil))))
-                   ;; The conses of a list's spine are visited in a loop.
-                   (cond ((consp object)
-                          (let ((found (visit (car object))))
-                            (when found
-                              (return found)))
-                          (setq object (cdr object)))
-                         (t (return (some #'visit (%children object)))))))))
-      (some #'visit objects))))
-
-(defun %write-entries (table)
-  "Write the operations that store the entries of TABLE, which is saved, in it,
-unless they refer to an object still being built: then TABLE waits for it."
-  (let* ((entries (%hash-table-entries table))
-         (object (and entries (%unfinished-dependency entries))))
-    (cond (object (push table (gethash object *waiting-tables*)))
-          (entries (mapc '%write entries)
-                   (%op ':entries)
-                   (%uint (mark-index (%mark table)))
-                   (%uint (hash-table-count table))))))
+           (%finish object (and (saved-structure-slots forms) t)))
+          (t (%begin object ':creating)
+             (%write (car forms))
+             (%op ':create)
+             (%finish object (and (cdr forms) t))))))
 
 (defun %hash-table-attributes (table)
   "Return the size, weakness, synchronization, rehash size, and rehash threshold
@@ -654,8 +779,7 @@ table itself."
     (dolist (attribute (%hash-table-attributes table))
       (%write attribute))
     (%op ':hash-table)
-    (%finish table)
-    (%write-entries table)))
+    (%finish table (plusp (hash-table-count table)))))
 
 (defun %write-string-object (string)
   (%op ':string)
@@ -667,7 +791,7 @@ table itself."
 or a simple vector."
   (let ((elements (%array-elements array))
         (position 0))
-    (setf (mark-state (%mark array)) ':writing)
+    (%begin array ':writing)
     (%write (array-element-type array))
     (%write (%array-dimensions array))
     (dolist (element elements)
@@ -761,13 +885,13 @@ character."
           ((packagep object) (%write-package object))
           ((and (consp object) (not (%saved-p object))) (%write-list object))
           ((consp object)
-           (setf (mark-state (%mark object)) ':writing)
+           (%begin object ':writing)
            (%write-child object 0 (car object))
            (%write-child object 1 (cdr object))
            (%op ':cons)
            (%finish object))
           ((simple-vector-p object)
-           (setf (mark-state (%mark object)) ':writing)
+           (%begin object ':writing)
            (dotimes (position (length object))
              (%write-child object position (svref object position)))
            (%op ':vector)
@@ -777,7 +901,7 @@ character."
           ((pathnamep object) (%write-pathname object))
           ((hash-table-p object) (%write-hash-table object))
           ((ir:cell-p object)
-           (setf (mark-state (%mark object)) ':writing)
+           (%begin object ':writing)
            (%write-child object 0 (ir:cell-value object))
            (%op ':cell)
            (%finish object))
@@ -812,12 +936,13 @@ character."
         (*output-length* 0)
         (*marks* (make-hash-table :test 'eq))
         (*load-forms* (make-hash-table :test 'eq))
-        (*creations* '())
-        (*waiting-tables* (make-hash-table :test 'eq))
+        (*unfinished* '())
+        (*creating* '())
+        (*waiting* (make-hash-table :test 'eq))
         (*next-index* 0)
         (*patches* (make-hash-table :test 'eq)))
     (dolist (operation operations)
-      (%scan (rest operation)))
+      (mapc '%scan (rest operation)))
     (dotimes (index (length *tape-magic*))
       (%byte (char-code (char *tape-magic* index))))
     (%uint +tape-version+)
