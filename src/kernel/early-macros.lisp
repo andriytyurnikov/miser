@@ -11,6 +11,7 @@
    #:check-package-lock
    #:*destructuring-error-type*
    #:*debug-quality-hook*
+   #:debug-quality
    #:*definition-sources-enabled*
    #:source-tracking-enabled-p
    #:source-tracking-for-debug-p
@@ -74,7 +75,7 @@ quality, or NIL before the compiler installs it.")
 (defun %definition-sources-enabled-p ()
   (or (not (boundp '*definition-sources-enabled*)) *definition-sources-enabled*))
 
-(defun %debug-quality (&optional environment)
+(defun debug-quality (&optional environment)
   "Return the effective DEBUG optimize quality in ENVIRONMENT (default 1)."
   (let ((hook (and (boundp '*debug-quality-hook*) *debug-quality-hook*)))
     (cond (hook (funcall hook environment))
@@ -122,7 +123,7 @@ or NIL when no source file is active, definition sources are disabled, or
         (threshold (and (%definition-sources-enabled-p) (%source-tracking-threshold))))
     (cond ((and file threshold
                 (or (= threshold 0)
-                    (>= (%debug-quality environment) threshold)))
+                    (>= (debug-quality environment) threshold)))
            (list `(%source-file ,file) position))
           (t '()))))
 

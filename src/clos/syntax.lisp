@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/syntax
   (:use #:cl)
   (:import-from #:miser-mop #:required-args)
-  (:import-from #:miser-internal/kernel/early-macros #:section-parameters #:source-location-arguments)
+  (:import-from #:miser-internal/kernel/early-macros
+                #:section-parameters #:debug-quality #:source-location-arguments)
   (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:import-from #:miser-ext #:simple-program-error)
   (:local-nicknames (#:mop #:miser-mop))
@@ -9,7 +10,8 @@
            #:method-lambda-protocol #:direct-method-arity-p
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
-           #:cached-slot-boundp #:start-instance #:note-class #:set-class-source)
+           #:cached-slot-boundp #:constant-initfunction #:start-instance #:finish-instance
+           #:note-class #:set-class-source)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
 (in-package #:miser-internal/clos/syntax)
@@ -115,13 +117,32 @@ arguments. Make the argument list only on CALL-NEXT-METHOD."
   (error '#+miser-xc-host host-program-error #-miser-xc-host simple-program-error
          :format-control control :format-arguments arguments))
 
-(defun %slot-option-form (entry)
+(defvar *nil-initfunction* (lambda () (declare (optimize (debug 0))) nil))
+(defvar *t-initfunction* (lambda () (declare (optimize (debug 0))) t))
+
+(defun constant-initfunction (value)
+  "Return a zero-argument function that returns VALUE."
+  (cond ((null value) *nil-initfunction*)
+        ((eq value t) *t-initfunction*)
+        (t (lambda () (declare (optimize (debug 0))) value))))
+
+(defun %constant-form-p (form)
+  (cond ((consp form) (and (eq (car form) 'quote) (consp (cdr form)) (null (cddr form))))
+        ((symbolp form) (or (null form) (eq form t) (keywordp form)))
+        (t t)))
+
+(defun %initfunction-form (form env)
+  (cond ((and (%constant-form-p form) (< (debug-quality env) 2))
+         `(constant-initfunction ,form))
+        (t `(lambda () ,form))))
+
+(defun %slot-option-form (entry env)
   (let ((key (car entry)) (value (if (cddr entry) (reverse (cdr entry)) (second entry))))
     (case key
-      ((:initform) `(:initform ',value :initfunction (lambda () ,value)))
+      ((:initform) `(:initform ',value :initfunction ,(%initfunction-form value env)))
       (otherwise `(',key ',value)))))
 
-(defun %slot-spec (spec)
+(defun %slot-spec (spec env)
   (let* ((parts (if (consp spec) spec (list spec)))
          (readers nil) (writers nil) (keys nil) (options nil) (tail (cdr parts)))
     (loop
@@ -142,9 +163,10 @@ arguments. Make the argument list only on CALL-NEXT-METHOD."
                     (clos-program-error "Repeated slot option ~S in ~S." key spec))
                    (t (push value (cdr entry)))))))))
     `(list :name ',(car parts) :readers ',(nreverse readers) :writers ',(nreverse writers)
-           :initargs ',(nreverse keys) ,@(mapcan #'%slot-option-form options))))
+           :initargs ',(nreverse keys)
+           ,@(mapcan (lambda (opt) (%slot-option-form opt env)) options))))
 
-(defun %default-forms (args)
+(defun %default-forms (args env)
   (let ((forms nil) (names nil))
     (loop
       (unless args (return (nreverse forms)))
@@ -154,11 +176,11 @@ arguments. Make the argument list only on CALL-NEXT-METHOD."
         (unless (symbolp key) (clos-program-error "Invalid default initarg name ~S." key))
         (when (member key names) (clos-program-error "Repeated default initarg ~S." key))
         (push key names)
-        (push `(list ',key ',form (lambda () ,form)) forms)))))
+        (push `(list ',key ',form ,(%initfunction-form form env)) forms)))))
 
-(defun %class-option (option)
+(defun %class-option (option env)
   (case (car option)
-    ((:default-initargs) (list ':direct-default-initargs `(list ,@(%default-forms (cdr option)))))
+    ((:default-initargs) (list ':direct-default-initargs `(list ,@(%default-forms (cdr option) env))))
     ((:metaclass :documentation)
      (unless (and (consp (cdr option)) (null (cddr option))
                   (if (eq (car option) ':documentation) (stringp (second option))
@@ -188,8 +210,8 @@ file (NOTE-CLASS)."
        (eval-when (:compile-toplevel) (note-class ',name))
        (set-class-source
         (mop:ensure-class ',name :direct-superclasses ',supers
-                          :direct-slots (list ,@(mapcar '%slot-spec slots))
-                          ,@(mapcan '%class-option options)
+                          :direct-slots (list ,@(mapcar (lambda (s) (%slot-spec s env)) slots))
+                          ,@(mapcan (lambda (opt) (%class-option opt env)) options)
                           ,@(if (assoc ':default-initargs options) nil '(:direct-default-initargs nil)))
         ,(first args) ,(second args)))))
 
@@ -220,15 +242,17 @@ file (NOTE-CLASS)."
                      :when (eq key ':allow-other-keys) :do (return-from make-instance form)
                      :collect key))
          (vars (loop :repeat (length keys) :collect (gensym "INITARG")))
-         (object (gensym "INSTANCE")) (slots (gensym "SLOTS")) (locations (gensym "LOCATIONS")))
+         (object (gensym "INSTANCE")) (slots (gensym "SLOTS"))
+         (locations (gensym "LOCATIONS")) (plan (gensym "PLAN")))
     ;; Evaluate the values before looking up the class: they may redefine it.
     `(let ,(loop :for var :in vars :for value :in (cdr args) :by #'cddr :collect `(,var ,value))
-       (multiple-value-bind (,object ,slots ,locations)
-           (start-instance ,class ',keys (load-time-value (list nil)))
+       (multiple-value-bind (,object ,slots ,locations ,plan)
+           (start-instance ,class ',keys (load-time-value (list nil)) t)
          (declare (ignorable ,slots ,locations))
          (cond (,object
                 ,@(loop :for var :in vars :for i :from 0
                         :collect `(setf (svref ,slots (svref ,locations ,i)) ,var))
+                (when ,plan (finish-instance ,object ,slots ,plan))
                 ,object)
                (t (funcall 'make-instance ,class ,@(mapcan #'list key-forms vars))))))))
 

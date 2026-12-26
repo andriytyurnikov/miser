@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/metaobjects
   (:use #:cl #:miser-internal/clos/storage)
   (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
   (:import-from #:miser-internal/kernel/primitives #:%primitive #:%object-ref)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
@@ -10,8 +11,9 @@
    #:wrapper #:make-wrapper #:wrapper-p #:wrapper-class #:wrapper-slots #:wrapper-size
    #:wrapper-successor #:wrapper-hash #:wrapper-initargs
    #:*unbound* #:*booting* #:*classes* #:*compile-time-classes* #:*fixed-layouts* #:*structure-lookup*
-   #:*standard-class* #:*slot-epoch* #:*initarg-epoch* #:*dispatch-epoch* #:next-dispatch-epoch
+   #:*standard-class* #:*slot-epoch* #:next-slot-epoch #:*initarg-epoch* #:*dispatch-epoch* #:next-dispatch-epoch
    #:record-generic #:forget-generics #:map-generics #:flush-dispatch-caches
+   #:publish-constructor-plan #:flush-constructor-caches
    #:class-for #:subclassp #:instance-of-p #:allocate-raw #:current-wrapper #:notify-dependents
    #:direct-methods #:c-name #:c-supers #:c-subs #:c-direct-slots #:c-wrapper #:c-cpl
    #:c-direct-defaults #:c-defaults #:c-prototype #:c-fast-slots #:c-accessors
@@ -56,6 +58,14 @@ wrapper remembers may have become wrong.")
 (defvar *dispatch-epoch* 0
   "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)
+
+(defun next-slot-epoch ()
+  "Atomically advance and return *SLOT-EPOCH*."
+  (loop
+    (let* ((old *slot-epoch*)
+           (new (1+ old)))
+      (when (eql (%primitive 'cas-symbol-value '*slot-epoch* old new) old)
+        (return new)))))
 
 (defun next-dispatch-epoch ()
   "Atomically advance and return *DISPATCH-EPOCH*."
@@ -146,10 +156,44 @@ wrapper remembers may have become wrong.")
                                   (or (null gf) (funcall predicate gf))))
                               *generics*)))
 
+(defvar *constructor-cache-lock* (make-lock))
+(defvar *constructor-caches* nil
+  "Weak table of active call-site constructor cache cells, detached on invalidation.")
+
+(defun publish-constructor-plan (cache old epoch slot-epoch next)
+  "Publish NEXT in CACHE while epochs match, and track CACHE until invalidated."
+  (let ((lock (%object-ref '*constructor-cache-lock* ':symbol ':value)))
+    (when lock
+      (with-lock (lock)
+        (when (and (eql epoch *constructor-epoch*)
+                   (eql slot-epoch *slot-epoch*))
+          (let ((table (or (%object-ref '*constructor-caches* ':symbol ':value)
+                           (setf *constructor-caches*
+                                 (make-hash-table :test 'eq :weakness ':key)))))
+            (setf (gethash cache table) t)
+            (unless (eq (%primitive 'compare-and-swap cache 0 old next) old)
+              (unless (car cache) (remhash cache table)))))))))
+
+(defun flush-constructor-caches ()
+  "Clear and retire cached constructor plans."
+  (let ((lock (%object-ref '*constructor-cache-lock* ':symbol ':value)))
+    (when lock
+      (with-lock (lock)
+        (let ((table (%object-ref '*constructor-caches* ':symbol ':value)))
+          (when table
+            (setf *constructor-caches* nil)
+            (maphash (lambda (cache present)
+                       (declare (ignore present))
+                       (setf (car cache) nil))
+                     table)))))))
+
+(setf *constructor-cache-flusher* #'flush-constructor-caches)
+
 (defun flush-dispatch-caches ()
   "Discard derived effective methods, wrapper keys and slot locations after class or
 protocol changes. A discriminator shares its cache cell with its generic function."
-  (incf *slot-epoch*)
+  (next-slot-epoch)
+  (flush-constructor-caches)
   (let ((epoch (next-dispatch-epoch)))
     (map-generics (lambda (gf)
                     (let ((cell (g-cache gf)))
@@ -172,7 +216,8 @@ compiled defines at compile time."
   (unless (symbolp symbol) (error 'type-error :datum symbol :expected-type 'symbol))
   (prog1 (cond (value (setf (gethash symbol *classes*) value))
                (t (remhash symbol *classes*) nil))
-    (incf *constructor-epoch*)))
+    (next-constructor-epoch)
+    (flush-constructor-caches)))
 
 (defun class-for (designator)
   "Resolve a class name or return an already resolved class."

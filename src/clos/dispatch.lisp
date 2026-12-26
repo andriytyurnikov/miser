@@ -420,6 +420,8 @@ of those that lost methods or dispatched on EQL specializers."
     (flush-dispatch-caches))
   (when (member (g-name gf) '(allocate-instance initialize-instance shared-initialize))
     (incf *initarg-epoch*))
+  (when (assoc gf *constructor-generics*)
+    (flush-constructor-caches))
   (mop:set-funcallable-instance-function gf
     (if *booting* (discriminator gf) (mop:compute-discriminating-function gf)))
   (when (and (not *booting*) (eq (g-name gf) 'mop:compute-discriminating-function))
