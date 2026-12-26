@@ -5,7 +5,7 @@
   (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
            #:*built-in-wrappers* #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
-           #:*constructor-generics* #:*constructor-epoch* #:constructor-bindings-p)
+           #:*constructor-generics* #:*constructor-epoch* #:next-constructor-epoch #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
 
 (in-package #:miser-internal/clos/storage)
@@ -113,6 +113,14 @@ records again as it needs them."
   "Changes when a class name, a class precedence list, or a constructor's
 dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
 
+(defun next-constructor-epoch ()
+  "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+  (loop
+    (let* ((old *constructor-epoch*)
+           (new (1+ old)))
+      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
+        (return new)))))
+
 (defun constructor-bindings-p ()
   "False if a function has been replaced or wrapped, for example by TRACE."
   (dolist (entry *constructor-generics* t)
@@ -129,7 +137,7 @@ dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
   (unless (functionp function)
     (error 'type-error :datum function :expected-type 'function))
   (prog1 (prim:%object-set instance ':funcallable-instance ':function function)
-    (when (assoc instance *constructor-generics*) (incf *constructor-epoch*))))
+    (when (assoc instance *constructor-generics*) (next-constructor-epoch))))
 
 (defun copy-callable-function (from to)
   "Copy the native call target from one funcallable instance to another."
