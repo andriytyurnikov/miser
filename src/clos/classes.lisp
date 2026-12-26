@@ -140,7 +140,8 @@
 (defun %set-precedence-list (class cpl)
   ;; COMPUTE-SLOTS can call TYPEP before the new wrapper is installed.
   (setf (c-cpl class) cpl)
-  (incf *constructor-epoch*))
+  (next-constructor-epoch)
+  (flush-constructor-caches))
 
 (defun finalize-class (class)
   "Finalize CLASS. Old wrappers retain just enough information for lazy migration."
@@ -160,7 +161,8 @@
                                  (mop:compute-default-initargs class))
           (c-prototype class) nil)
     (unless *booting* (setf (c-fast-slots class) (%fast-slots-p class)))
-    (incf *slot-epoch*))
+    (next-slot-epoch)
+    (when old (flush-constructor-caches)))
   class)
 
 (defun %overrides-p (meta specializer)
@@ -179,7 +181,8 @@
              (declare (ignore name))
              (setf (c-fast-slots meta) (%fast-slots-p meta)))
            *classes*)
-  (incf *slot-epoch*))
+  (next-slot-epoch)
+  (flush-constructor-caches))
 
 (defvar *kernel-graph*
   '((t built-in-class)
