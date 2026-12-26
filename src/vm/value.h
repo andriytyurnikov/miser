@@ -23,10 +23,16 @@ _Static_assert(sizeof(_Atomic value) == MISER_WORD_BYTES &&
 
 /* The program can change a word with COMPARE-AND-SWAP or ATOMIC-ADD while
  * other threads read or write it, so the VM accesses the words of objects
- * that hold values, and their headers, through these, as atomic objects:
- * relaxed, except for the read-modify-write operations, which are
- * sequentially consistent. Code that runs with the world stopped, or on an
- * object that no other thread can reach yet, accesses words directly. */
+ * that hold values, and their headers, through these, as atomic objects.
+ * Stores use release ordering so an object's header and contents are
+ * visible before a pointer to it is; ordinary loads stay relaxed and rely
+ * on hardware address-dependency ordering for reads through the loaded
+ * pointer (callers must dereference the loaded value, not an equal
+ * constant). Low-level OBJECT-REF and OBJECT-REF-X loads use acquire
+ * ordering so multi-word protocols such as CLOS wrapper and slot-vector
+ * updates stay ordered across sibling slots. Read-modify-write operations
+ * are sequentially consistent. Code that runs with the world stopped, or on
+ * an object that no other thread can reach yet, accesses words directly. */
 static inline value word_load(const value *p)
 {
     return atomic_load_explicit((const _Atomic value *)p, memory_order_relaxed);
@@ -39,7 +45,7 @@ static inline value word_load_acquire(const value *p)
 
 static inline void word_store(value *p, value v)
 {
-    atomic_store_explicit((_Atomic value *)p, v, memory_order_relaxed);
+    atomic_store_explicit((_Atomic value *)p, v, memory_order_release);
 }
 
 /* Set *p to new if it holds *old, and return whether it did; else store

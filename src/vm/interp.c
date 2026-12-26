@@ -638,7 +638,7 @@ static inline value callable(value f, value *name)
 
 static value *undefined_template(void)
 {
-    value f = vm.roots[MISER_ROOT_UNDEFINED_FUNCTION];
+    value f = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
 
     return is_function(f) ? template_of(f) : 0;
 }
@@ -749,7 +749,7 @@ int fixnum_arithmetic(unsigned op, value a, value b, value *result)
  * its final tail call. A replacement must see the original operands. */
 int word_handler(struct thread *th, unsigned op)
 {
-    value vector = vm.roots[MISER_ROOT_TRAP_VECTOR], kinds, operation;
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]), kinds, operation;
     const value *handler, *path, *kernel, *ops;
     unsigned trap = op == MISER_OP_ADD ? MISER_TRAP_GENERIC_ADD
                     : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB
@@ -867,14 +867,15 @@ static int map_words(struct thread *th, const unsigned char *pc, const value *fp
 /* The bytes of a u8-vector, of the UTF-8 encoding of a string, or of a
  * template's bytecode, and their number in *bytes, or 0 if v is none of
  * these. */
-static const unsigned char *byte_data(value v, size_t *bytes)
+static const unsigned char *byte_data(value v, size_t *bytes, value *holder)
 {
+    *holder = v;
     if (is_type(v, MISER_WIDETAG_U8_VECTOR)) {
         *bytes = header_length(obj(v)[0]);
         return (const unsigned char *)(obj(v) + 1);
     }
     if (is_type(v, MISER_WIDETAG_STRING)) {
-        return string_bytes(v, bytes);
+        return held_string_bytes(v, bytes, holder);
     }
     if (is_type(v, MISER_WIDETAG_TEMPLATE)) {
         *bytes = (size_t)fixnum_value(obj(v)[MISER_TEMPLATE_BYTECODE_LENGTH]);
@@ -1457,7 +1458,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         if (*pc == MISER_OP_OBJECT_SET) {
             store(&obj(object)[index], acc);
         } else {
-            v = word_load(&obj(object)[index]);
+            v = word_load_acquire(&obj(object)[index]);
         }
         break;
     }
@@ -1485,20 +1486,25 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_BYTE_REF:
     case MISER_OP_BYTE_LENGTH: {
         size_t length;
-        const unsigned char *bytes = byte_data(*pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc,
-                                               &length);
+        value target = *pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc, holder;
+        const unsigned char *bytes;
+        unsigned char byte;
 
-        if (!bytes) {
-            return 0;
-        }
-        if (*pc == MISER_OP_BYTE_LENGTH) {
-            v = make_fixnum((int64_t)length);
-        } else {
+        do {
+            bytes = byte_data(target, &length, &holder);
+            if (!bytes) {
+                return 0;
+            }
+            if (*pc == MISER_OP_BYTE_LENGTH) {
+                v = make_fixnum((int64_t)length);
+                break;
+            }
             if (!is_fixnum(acc) || acc >= make_fixnum((int64_t)length)) {
                 return 0;
             }
-            v = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
-        }
+            byte = bytes[acc >> MISER_FIXNUM_TAG_BITS];
+            v = make_fixnum(byte);
+        } while (*pc == MISER_OP_BYTE_REF && inline_string_moved(target, holder));
         break;
     }
     case MISER_OP_BYTE_SET:
@@ -1567,7 +1573,7 @@ static int can_forward_rest(value *tp, size_t fixed)
 size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
                         int allow, value *values)
 {
-    value allow_other_keys = vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS];
+    value allow_other_keys = word_load(&vm.roots[MISER_ROOT_ALLOW_OTHER_KEYS]);
     size_t i, j, unknown = count;
     int allow_argument = 0;
 
@@ -2601,7 +2607,7 @@ static int run(struct thread *th, value fn)
                 INDEX_ERROR(a, make_fixnum(slot), object_limit(a));
             }
             if (pc[-3] == MISER_OP_OBJECT_REF) {
-                acc = word_load(&obj(a)[slot]);
+                acc = word_load_acquire(&obj(a)[slot]);
                 FOLLOW(JUMP_IF_NIL, conditional_jump);
                 goto store_result;
             }
@@ -2613,7 +2619,7 @@ static int run(struct thread *th, value fn)
             if (!is_fixnum(acc) || !object_word(a, fixnum_value(acc))) {
                 INDEX_ERROR(a, acc, object_limit(a));
             }
-            acc = word_load(&obj(a)[fixnum_value(acc)]);
+            acc = word_load_acquire(&obj(a)[fixnum_value(acc)]);
             continue;
         case MISER_OP_OBJECT_SET_X:
             a = fp[pc[0]];
@@ -2709,20 +2715,25 @@ static int run(struct thread *th, value fn)
         case MISER_OP_BYTE_REF: {
             size_t length = 0;
             const unsigned char *bytes;
+            value holder;
+            unsigned char byte;
 
             f = fp[pc[0]];
             pc += 1;
-            bytes = byte_data(f, &length);
-            if (!bytes) {
-                TYPE_ERROR(f, MISER_CLASS_U8_VECTOR);
-            }
-            if (!is_fixnum(acc)) {
-                TYPE_ERROR(acc, MISER_CLASS_FIXNUM);
-            }
-            if (acc >= make_fixnum((int64_t)length)) {
-                INDEX_ERROR(f, acc, length);
-            }
-            acc = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
+            do {
+                bytes = byte_data(f, &length, &holder);
+                if (!bytes) {
+                    TYPE_ERROR(f, MISER_CLASS_U8_VECTOR);
+                }
+                if (!is_fixnum(acc)) {
+                    TYPE_ERROR(acc, MISER_CLASS_FIXNUM);
+                }
+                if (acc >= make_fixnum((int64_t)length)) {
+                    INDEX_ERROR(f, acc, length);
+                }
+                byte = bytes[acc >> MISER_FIXNUM_TAG_BITS];
+            } while (inline_string_moved(f, holder));
+            acc = make_fixnum(byte);
             continue;
         }
         case MISER_OP_BYTE_SET:
@@ -2738,8 +2749,9 @@ static int run(struct thread *th, value fn)
             continue;
         case MISER_OP_BYTE_LENGTH: {
             size_t length = 0;
+            value holder;
 
-            if (!byte_data(acc, &length)) {
+            if (!byte_data(acc, &length, &holder)) {
                 TYPE_ERROR(acc, MISER_CLASS_U8_VECTOR);
             }
             acc = make_fixnum((int64_t)length);
@@ -3239,7 +3251,7 @@ static int run(struct thread *th, value fn)
          * trapping instruction. If the handler's frame would enter the
          * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
          * handler takes no arguments. */
-        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
         value handler = nil;
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];

@@ -230,7 +230,7 @@ static uintptr_t SLJIT_FUNC native_call(struct thread *th, const unsigned char *
     if (trap) {
         unsigned number = op == MISER_OP_MUL ? MISER_TRAP_GENERIC_MUL
                           : op == MISER_OP_SUB ? MISER_TRAP_GENERIC_SUB : MISER_TRAP_GENERIC_ADD;
-        value vector = vm.roots[MISER_ROOT_TRAP_VECTOR];
+        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
 
         a = fp[pc[op == MISER_OP_LD_ADD ? 2 : 1]];
         b = op == MISER_OP_LD_ADD ? fp[pc[1]] : acc;
@@ -672,8 +672,8 @@ static int SLJIT_FUNC matrix_element(struct thread *th, const value *args, int s
     if (header_info(word_load(p)) != 2 || is_fixnum(word_load(&p[MISER_ARRAY_HEADER_DISPLACEMENT]))) {
         return 0;
     }
-    columns = word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS + 1]);
-    if (row >= word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS]) || column >= columns) {
+    columns = word_load_acquire(&p[MISER_ARRAY_HEADER_FIXED_WORDS + 1]);
+    if (row >= word_load_acquire(&p[MISER_ARRAY_HEADER_FIXED_WORDS]) || column >= columns) {
         return 0;
     }
     data = word_load(&p[MISER_ARRAY_HEADER_DATA]);
@@ -1179,12 +1179,25 @@ static void vector_address(struct builder *b)
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
 }
 
+static void emit_acquire_fence(struct sljit_compiler *c)
+{
+#if SLJIT_CONFIG_ARM_64
+    /* DMB ISHLD: order preceding loads before later memory accesses. */
+    uint32_t dmb_ishld = 0xD50339BFu;
+
+    sljit_emit_op_custom(c, &dmb_ishld, sizeof dmb_ishld);
+#else
+    (void)c;
+#endif
+}
+
 /* Check the current layout on each read: a store can move the bytes to
  * a buffer. Leave the original index in ACC until every guard succeeds. */
 static unsigned string_read(struct builder *b, unsigned slot, unsigned next)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done;
+    struct sljit_jump *other, *retry, *done;
+    struct sljit_label *slow;
 
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
     check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
@@ -1197,11 +1210,19 @@ static unsigned string_read(struct builder *b, unsigned slot, unsigned next)
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM,
                    HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, HEADER_FLAG(MISER_FLAG_ASCII));
-    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
-    sljit_emit_op1(c, SLJIT_MOV_U8, A, 0, SLJIT_MEM2(A, B), 0);
+    sljit_emit_op2(c, SLJIT_ADD, TMP, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM2(TMP, B), 0);
+    emit_acquire_fence(c);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, SLJIT_IMM,
+                    HEADER_FLAG(MISER_FLAG_INDIRECT));
+    retry = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, TMP, 0);
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
-    sljit_set_label(other, sljit_emit_label(c));
+    slow = sljit_emit_label(c);
+    sljit_set_label(other, slow);
+    sljit_set_label(retry, slow);
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, B, 0);
     sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
@@ -1635,6 +1656,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned char *p, c
             sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
             header_address(b, A);
             sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), p[1] * WORD_BYTES);
+            emit_acquire_fence(c);
             break;
         }
         /* With MISER_GC_VERIFY, let object_word check the slot too. */
