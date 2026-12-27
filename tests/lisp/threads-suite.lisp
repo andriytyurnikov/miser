@@ -1688,4 +1688,23 @@
              (eval `(defmethod ,probe ((x symbol)) x))
              (check (eq (funcall (fdefinition probe) ':free) ':free)))
         (mt:signal-semaphore release))
-      (check (eq (mt:join-thread t1 :timeout 5) ':handled)))))
+      (check (eq (mt:join-thread t1 :timeout 5) ':handled))))
+
+  ;; Threads that set and clear different bits of one byte keep each other's bits.
+  (let ((lost 0))
+    (dotimes (round 200)
+      (let* ((bits (make-array 8 :element-type 'bit :initial-element 0))
+             (start nil)
+             (threads (loop :for i :below 8
+                            :collect (mt:make-thread
+                                      (lambda (i)
+                                        (loop :until start)
+                                        (setf (sbit bits i) 1)
+                                        (when (oddp i)
+                                          (setf (sbit bits i) 0)))
+                                      :arguments (list i)))))
+        (setq start t)
+        (dolist (thread threads)
+          (mt:join-thread thread))
+        (incf lost (count 1 (bit-xor bits #*10101010)))))
+    (check (eql lost 0))))

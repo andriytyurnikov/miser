@@ -310,6 +310,18 @@ signals, or NIL if it signals none."
            (make-array '(2 2) :element-type 'bit :initial-contents rows)))
     (check (equalp (bit-and (bits '((1 1) (0 1))) (bits '((1 0) (1 1)))) (bits '((1 0) (0 1)))))))
 
+(deftest fill-bit-vectors
+  ;; FILL stores whole words, and keeps the bits around the range.
+  (let ((limits '(0 1 7 8 63 64 65 127 128 130)))
+    (dolist (start limits)
+      (dolist (end (member start limits))
+        (dolist (bit '(0 1))
+          (let ((bits (make-array 130 :element-type 'bit :initial-element (- 1 bit))))
+            (fill bits bit :start start :end end)
+            (check (loop :for i :below 130
+                         :always (eql (sbit bits i)
+                                      (if (<= start i (1- end)) bit (- 1 bit)))))))))))
+
 (deftest fill-pointers
   (let ((v (make-array 2 :fill-pointer 0 :element-type 'character)))
     (check (and (array-has-fill-pointer-p v) (adjustable-array-p v) (stringp v)))
