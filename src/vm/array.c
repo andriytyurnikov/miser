@@ -135,7 +135,7 @@ static int data_ref(struct thread *th, value v, size_t i, value *result)
         *result = make_character(string_char(th, v, i));
         return PRIM_OK;
     case MISER_WIDETAG_BIT_VECTOR:
-        *result = make_fixnum(b[i / 8] >> i % 8 & 1);
+        *result = make_fixnum(word_load(&p[1 + i / 64]) >> i % 64 & 1);
         return PRIM_OK;
     default:
         return element_load(th, w, b, i, result);
@@ -378,6 +378,35 @@ static int string_replace(struct thread *th, value target, size_t target_start, 
     return status;
 }
 
+/* Store the bits of x that are in mask in the word at p. Other threads can
+ * store in the others meanwhile. */
+static void store_bits(value *p, uint64_t mask, uint64_t x)
+{
+    value old = word_load(p);
+
+    while (!word_cas(p, &old, (old & ~mask) | (x & mask))) {
+    }
+}
+
+/* Store the bit x in elements start to end, at least one, of the bit
+ * vector v. */
+static void fill_bits(value v, size_t start, size_t end, int x)
+{
+    value *p = obj(v) + 1 + start / 64, *last = obj(v) + 1 + (end - 1) / 64;
+    uint64_t bits = x ? ~UINT64_C(0) : 0;
+    uint64_t from = ~UINT64_C(0) << start % 64, to = ~UINT64_C(0) >> (63 - (end - 1) % 64);
+
+    if (p == last) {
+        store_bits(p, from & to, bits);
+        return;
+    }
+    store_bits(p, from, bits);
+    while (++p < last) {
+        word_store(p, bits);
+    }
+    store_bits(last, to, bits);
+}
+
 /* Store x as the element at index i of the data vector v. */
 static int data_set(struct thread *th, value v, size_t i, value x)
 {
@@ -398,7 +427,11 @@ static int data_set(struct thread *th, value v, size_t i, value x)
         if (x != make_fixnum(0) && x != make_fixnum(1)) {
             return element_error(th, x, v);
         }
-        b[i / 8] = (unsigned char)((b[i / 8] & ~(1u << i % 8)) | (unsigned)(x >> 2) << i % 8);
+        if (x == make_fixnum(0)) {
+            word_fetch_and(&p[1 + i / 64], ~(UINT64_C(1) << i % 64));
+        } else {
+            word_fetch_or(&p[1 + i / 64], UINT64_C(1) << i % 64);
+        }
         return PRIM_OK;
     default:
         return element_store(w, b, i, x) ? PRIM_OK : element_error(th, x, v);
@@ -546,6 +579,11 @@ int fill_vector(struct thread *th, value *args, value *result)
     if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_STRING)) {
         return is_character(x) ? string_fill(th, v, start, end, character_code(x))
                                : element_error(th, x, v);
+    }
+    if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_BIT_VECTOR) &&
+        (x == make_fixnum(0) || x == make_fixnum(1))) {
+        fill_bits(v, start, end, x != make_fixnum(0));
+        return PRIM_OK;
     }
     for (i = start; status == PRIM_OK && i < end; i++) {
         status = data_set(th, v, i, x);
@@ -714,8 +752,8 @@ static uint64_t boole_word(unsigned t, uint64_t x, uint64_t y)
 int bit_boole(struct thread *th, value *args, value *result)
 {
     value r = args[1], a = args[2], b = args[3], count = args[4];
-    const unsigned char *ap, *bp;
-    unsigned char *rp;
+    const value *ap, *bp;
+    value *rp;
     unsigned t;
     size_t n, i;
     int k;
@@ -737,26 +775,17 @@ int bit_boole(struct thread *th, value *args, value *result)
         }
     }
     n = (size_t)fixnum_value(count);
-    rp = (unsigned char *)(obj(r) + 1);
-    ap = (const unsigned char *)(obj(a) + 1);
-    bp = (const unsigned char *)(obj(b) + 1);
+    rp = obj(r) + 1;
+    ap = obj(a) + 1;
+    bp = obj(b) + 1;
     /* Each bit of the result depends only on the bits at its own index, so
      * the vectors may be the same. */
-    for (i = 0; i + 8 <= n / 8; i += 8) {
-        uint64_t x, y, z;
-
-        memcpy(&x, ap + i, 8);
-        memcpy(&y, bp + i, 8);
-        z = boole_word(t, x, y);
-        memcpy(rp + i, &z, 8);
+    for (i = 0; i < n / 64; i++) {
+        word_store(&rp[i], boole_word(t, word_load(&ap[i]), word_load(&bp[i])));
     }
-    for (; i < n / 8; i++) {
-        rp[i] = (unsigned char)boole_word(t, ap[i], bp[i]);
-    }
-    if (n % 8) {
-        unsigned mask = (1u << n % 8) - 1;
-
-        rp[i] = (unsigned char)((rp[i] & ~mask) | (boole_word(t, ap[i], bp[i]) & mask));
+    if (n % 64) {
+        store_bits(&rp[i], (UINT64_C(1) << n % 64) - 1,
+                   boole_word(t, word_load(&ap[i]), word_load(&bp[i])));
     }
     return PRIM_OK;
 }
