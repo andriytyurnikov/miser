@@ -26,10 +26,6 @@
 _Static_assert(MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_COUNT <= MISER_IMAGE_HEADER_WORDS,
                "the roots fit in the image header");
 
-/* Where an image is saved when none is loaded: where genesis puts cold
- * worlds. */
-#define DEFAULT_BASE ((uint64_t)1 << 36)
-
 static int fail(const char *path, const char *problem)
 {
     char text[512];
@@ -1643,7 +1639,7 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     sv.rebuild_cold = !sv.omit_cold &&
                       (sv.omit_docstrings || sv.omit_sources || sv.omit_lambda_lists);
     sv.control_stack_mb = control_stack_mb;
-    sv.base = vm.image.preferred_base ? vm.image.preferred_base : DEFAULT_BASE;
+    sv.base = vm.image.preferred_base ? vm.image.preferred_base : MISER_IMAGE_BASE;
     memcpy(sv.roots, vm.roots, sizeof sv.roots);
     sv.roots[MISER_ROOT_INITIAL_FUNCTION] = function;
     sv.roots[MISER_ROOT_RELOCATION_COUNTER] = make_fixnum(counter_root() + 2);

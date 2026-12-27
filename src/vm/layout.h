@@ -107,6 +107,8 @@
 #define MISER_CARD_BYTES 512
 /* Alignment of the image mapping in the file and in memory. */
 #define MISER_SEGMENT_ALIGNMENT 65536
+/* The preferred base of new images, 1 TB. macOS maps nothing where it is asked to between 4 GB and 448 GB, and often uses the addresses just above for itself. */
+#define MISER_IMAGE_BASE UINT64_C(1099511627776)
 /* The first word of an image file: the bytes "MISERIMG" read as a little-endian word. */
 #define MISER_IMAGE_MAGIC UINT64_C(5137843367598836045)
 /* Words reserved for the image header at the start of the file. */

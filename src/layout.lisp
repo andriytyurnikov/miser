@@ -137,6 +137,9 @@ room left for the others its body needs.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
+    (image-base #x10000000000
+     "The preferred base of new images, 1 TB. macOS maps nothing where it is asked to between 4 GB
+and 448 GB, and often uses the addresses just above for itself.")
 
     ;; Image files.
     (image-magic #.(%little-endian-word "MISERIMG")
